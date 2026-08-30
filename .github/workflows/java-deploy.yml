@@ -1,0 +1,216 @@
+# Reusable build-and-roll for the Java Cloud Run services (and jobs).
+#
+# Two ideas carry this file:
+#
+#  1. CONTENT HASH as the build gate. The image tag is derived from what actually goes into the
+#     image — the service's sources, pom and Dockerfile, plus the exact commit of
+#     student360-common it is built against — so a push that changes nothing an image cares about
+#     (docs, workflows) finds its tag already in Artifact Registry and skips the build entirely.
+#     The tag identifies inputs; it is never what gets deployed.
+#
+#  2. DIGEST as the rollout unit. A tag can be moved; a digest cannot. The revision always names
+#     exactly the bytes it runs, so a rollback is `gcloud run services update --image=@sha256:…`
+#     with a digest read off a previous run's summary. `provenance: false` is load-bearing:
+#     without it buildx pushes an OCI index and the digest captured here would not be the one
+#     Cloud Run records.
+#
+# Keyless: the job trades GitHub's OIDC token for short-lived Google credentials through Workload
+# Identity Federation. Everything it consumes is an Actions *variable* written by
+# terraform-backend's github-setup.sh — none of the values is a credential, so there are no
+# secrets to rotate or leak.
+name: java-deploy
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Cloud Run service (or job) name, e.g. s360-core
+        type: string
+        required: true
+      image:
+        description: Image name inside the registry; defaults to the service name
+        type: string
+        default: ""
+      run-type:
+        description: "'service' or 'job'"
+        type: string
+        default: service
+      public-smoke-path:
+        description: HTTP path to poll after the rollout; empty skips the HTTP smoke
+        type: string
+        default: ""
+      java-version:
+        type: string
+        default: "21"
+      common-ref:
+        description: Ref of visionEAE/student360-common to build against
+        type: string
+        default: main
+      needs-common:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write # the OIDC token the whole keyless setup hangs on
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: service
+
+      - name: Check out student360-common
+        if: inputs.needs-common
+        uses: actions/checkout@v4
+        with:
+          repository: visionEAE/student360-common
+          ref: ${{ inputs.common-ref }}
+          path: common
+
+      - name: Compute the content hash
+        id: hash
+        env:
+          APP_HASH: ${{ hashFiles('service/src/**', 'service/pom.xml', 'service/Dockerfile') }}
+          NEEDS_COMMON: ${{ inputs.needs-common }}
+        run: |
+          set -euo pipefail
+          common_sha="none"
+          if [ "${NEEDS_COMMON}" = "true" ]; then
+            common_sha="$(git -C common rev-parse HEAD)"
+          fi
+          content_hash="$(printf '%s:%s' "${APP_HASH}" "${common_sha}" | sha256sum | cut -c1-16)"
+          {
+            echo "tag=content-${content_hash}"
+            echo "common_sha=${common_sha}"
+          } >>"${GITHUB_OUTPUT}"
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+          token_format: access_token
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Reuse the image if this content was already built
+        id: gate
+        env:
+          IMAGE: ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}
+          TAG: ${{ steps.hash.outputs.tag }}
+        run: |
+          set -euo pipefail
+          digest="$(gcloud artifacts docker images describe "${IMAGE}:${TAG}" \
+            --format='value(image_summary.digest)' 2>/dev/null || true)"
+          if [ -n "${digest}" ]; then
+            echo "Content already built: ${IMAGE}@${digest}"
+            echo "digest=${digest}" >>"${GITHUB_OUTPUT}"
+            echo "built=false" >>"${GITHUB_OUTPUT}"
+          else
+            echo "built=true" >>"${GITHUB_OUTPUT}"
+          fi
+
+      - uses: actions/setup-java@v4
+        if: steps.gate.outputs.built == 'true'
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+
+      - name: Build the jar
+        if: steps.gate.outputs.built == 'true'
+        env:
+          NEEDS_COMMON: ${{ inputs.needs-common }}
+        run: |
+          set -euo pipefail
+          if [ "${NEEDS_COMMON}" = "true" ]; then
+            mvn -B -q -f common/pom.xml -DskipTests install
+          fi
+          mvn -B -q -f service/pom.xml -DskipTests package
+
+      - name: Log in to Artifact Registry
+        if: steps.gate.outputs.built == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.GCP_REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.gate.outputs.built == 'true'
+
+      - name: Build and push
+        id: build
+        if: steps.gate.outputs.built == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: service
+          push: true
+          tags: |
+            ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}:${{ steps.hash.outputs.tag }}
+            ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}:${{ github.sha }}
+            ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}:latest
+          provenance: false
+
+      - name: Roll the revision
+        id: roll
+        env:
+          SERVICE: ${{ inputs.service }}
+          REGION: ${{ vars.GCP_REGION }}
+          RUN_TYPE: ${{ inputs.run-type }}
+          IMAGE: ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}@${{ steps.gate.outputs.built == 'true' && steps.build.outputs.digest || steps.gate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "Rolling ${SERVICE} to ${IMAGE}"
+          if [ "${RUN_TYPE}" = "job" ]; then
+            gcloud run jobs update "${SERVICE}" --region="${REGION}" --image="${IMAGE}" --quiet
+          else
+            gcloud run services update "${SERVICE}" --region="${REGION}" --image="${IMAGE}" --quiet
+            url="$(gcloud run services describe "${SERVICE}" --region="${REGION}" --format='value(status.url)')"
+            echo "url=${url}" >>"${GITHUB_OUTPUT}"
+          fi
+
+      - name: Smoke test
+        if: inputs.run-type == 'service' && inputs.public-smoke-path != ''
+        env:
+          URL: ${{ steps.roll.outputs.url }}
+          SMOKE_PATH: ${{ inputs.public-smoke-path }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 12); do
+            body="$(curl -fsS --max-time 10 "${URL}${SMOKE_PATH}" || true)"
+            case "${body}" in
+              *'"status":"UP"'* | *'<!doctype html'* | *'<!DOCTYPE html'*)
+                echo "smoke ok on attempt ${attempt}"
+                exit 0
+                ;;
+            esac
+            echo "attempt ${attempt}: not ready yet"
+            sleep 5
+          done
+          echo "::error::${URL}${SMOKE_PATH} never became ready after the rollout."
+          exit 1
+
+      - name: Summary
+        if: always()
+        env:
+          DIGEST: ${{ steps.gate.outputs.built == 'true' && steps.build.outputs.digest || steps.gate.outputs.digest }}
+        run: |
+          {
+            echo "### ${{ inputs.service }} deploy"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| common | \`${{ steps.hash.outputs.common_sha }}\` |"
+            echo "| Content tag | \`${{ steps.hash.outputs.tag }}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Image built | ${{ steps.gate.outputs.built }} |"
+            echo "| URL | ${{ steps.roll.outputs.url }} |"
+          } >>"${GITHUB_STEP_SUMMARY}"

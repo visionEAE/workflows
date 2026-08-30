@@ -1,0 +1,58 @@
+# Reusable verification for every Java repository. Callers stay thin:
+#
+#   jobs:
+#     ci:
+#       uses: visionEAE/workflows/.github/workflows/java-ci.yml@main
+#
+# The services depend on student360-common as a SNAPSHOT resolved from the local Maven
+# repository — exactly what `make build-common` does on a workstation — so the workflow checks
+# common out beside the service and installs it first. No package registry, no version dance:
+# the common ref used here is the same input the deploy workflow folds into its content hash.
+name: java-ci
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: JDK version
+        type: string
+        default: "21"
+      common-ref:
+        description: Ref of visionEAE/student360-common to build against
+        type: string
+        default: main
+      needs-common:
+        description: Whether this repository depends on student360-common
+        type: boolean
+        default: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: service
+
+      - name: Check out student360-common
+        if: inputs.needs-common
+        uses: actions/checkout@v4
+        with:
+          repository: visionEAE/student360-common
+          ref: ${{ inputs.common-ref }}
+          path: common
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+
+      - name: Install student360-common
+        if: inputs.needs-common
+        run: mvn -B -q -f common/pom.xml -DskipTests install
+
+      - name: Verify
+        run: mvn -B -f service/pom.xml verify

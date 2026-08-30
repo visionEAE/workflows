@@ -1,0 +1,161 @@
+# Reusable build-and-roll for the SPA's nginx image.
+#
+# Vite inlines VITE_GATEWAY_URL at build time, so the workflow fetches the gateway's live URL
+# from Cloud Run right before building and folds it into the content hash: a gateway URL change
+# (a recreated service) makes the web content stale even when no source file moved. Same gate,
+# same digest rollout as java-deploy.
+name: frontend-deploy
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Cloud Run service name, e.g. s360-web
+        type: string
+        required: true
+      image:
+        type: string
+        default: ""
+      gateway-service:
+        description: Cloud Run name of the gateway whose URL is baked into the bundle
+        type: string
+        default: s360-gateway
+      node-version:
+        type: string
+        default: "22"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: service
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+          token_format: access_token
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Fetch the gateway URL
+        id: gateway
+        env:
+          GATEWAY: ${{ inputs.gateway-service }}
+          REGION: ${{ vars.GCP_REGION }}
+        run: |
+          set -euo pipefail
+          url="$(gcloud run services describe "${GATEWAY}" --region="${REGION}" --format='value(status.url)')"
+          test -n "${url}"
+          echo "url=${url}" >>"${GITHUB_OUTPUT}"
+
+      - name: Compute the content hash
+        id: hash
+        env:
+          APP_HASH: ${{ hashFiles('service/src/**', 'service/public/**', 'service/index.html', 'service/package-lock.json', 'service/vite.config.ts', 'service/tsconfig*.json', 'service/Dockerfile', 'service/nginx.conf') }}
+          GATEWAY_URL: ${{ steps.gateway.outputs.url }}
+        run: |
+          set -euo pipefail
+          content_hash="$(printf '%s:%s' "${APP_HASH}" "${GATEWAY_URL}" | sha256sum | cut -c1-16)"
+          echo "tag=content-${content_hash}" >>"${GITHUB_OUTPUT}"
+
+      - name: Reuse the image if this content was already built
+        id: gate
+        env:
+          IMAGE: ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}
+          TAG: ${{ steps.hash.outputs.tag }}
+        run: |
+          set -euo pipefail
+          digest="$(gcloud artifacts docker images describe "${IMAGE}:${TAG}" \
+            --format='value(image_summary.digest)' 2>/dev/null || true)"
+          if [ -n "${digest}" ]; then
+            echo "Content already built: ${IMAGE}@${digest}"
+            echo "digest=${digest}" >>"${GITHUB_OUTPUT}"
+            echo "built=false" >>"${GITHUB_OUTPUT}"
+          else
+            echo "built=true" >>"${GITHUB_OUTPUT}"
+          fi
+
+      - name: Log in to Artifact Registry
+        if: steps.gate.outputs.built == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.GCP_REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.gate.outputs.built == 'true'
+
+      - name: Build and push
+        id: build
+        if: steps.gate.outputs.built == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: service
+          push: true
+          build-args: |
+            VITE_GATEWAY_URL=${{ steps.gateway.outputs.url }}
+          tags: |
+            ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}:${{ steps.hash.outputs.tag }}
+            ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}:${{ github.sha }}
+            ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}:latest
+          provenance: false
+
+      - name: Roll the revision
+        id: roll
+        env:
+          SERVICE: ${{ inputs.service }}
+          REGION: ${{ vars.GCP_REGION }}
+          IMAGE: ${{ vars.GCP_ARTIFACT_REPO }}/${{ inputs.image != '' && inputs.image || inputs.service }}@${{ steps.gate.outputs.built == 'true' && steps.build.outputs.digest || steps.gate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "Rolling ${SERVICE} to ${IMAGE}"
+          gcloud run services update "${SERVICE}" --region="${REGION}" --image="${IMAGE}" --quiet
+          url="$(gcloud run services describe "${SERVICE}" --region="${REGION}" --format='value(status.url)')"
+          echo "url=${url}" >>"${GITHUB_OUTPUT}"
+
+      - name: Smoke test
+        env:
+          URL: ${{ steps.roll.outputs.url }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 12); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${URL}/" || true)"
+            if [ "${code}" = "200" ]; then
+              echo "smoke ok on attempt ${attempt}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: HTTP ${code}"
+            sleep 5
+          done
+          echo "::error::${URL}/ never answered 200 after the rollout."
+          exit 1
+
+      - name: Summary
+        if: always()
+        env:
+          DIGEST: ${{ steps.gate.outputs.built == 'true' && steps.build.outputs.digest || steps.gate.outputs.digest }}
+        run: |
+          {
+            echo "### ${{ inputs.service }} deploy"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Gateway URL | ${{ steps.gateway.outputs.url }} |"
+            echo "| Content tag | \`${{ steps.hash.outputs.tag }}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Image built | ${{ steps.gate.outputs.built }} |"
+            echo "| URL | ${{ steps.roll.outputs.url }} |"
+          } >>"${GITHUB_STEP_SUMMARY}"
